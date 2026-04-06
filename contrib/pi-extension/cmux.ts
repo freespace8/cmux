@@ -1,10 +1,11 @@
 /**
  * cmux integration extension for pi coding agent.
  *
- * When the agent is running, prepends an animated braille spinner to the
- * workspace title (e.g. "⠹ π - t-code"). When the agent stops the original
- * title is restored. No separate status line is created — the animation
- * lives in the title itself, matching the Codex-style UX.
+ * Features:
+ * - Animated braille spinner in workspace title during agent execution
+ * - Completion notification (sidebar + macOS system notification) with
+ *   the last assistant message, matching Codex behavior
+ * - Agent PID registration for stale-session detection
  *
  * Installation:
  *   ln -sf "$(pwd)/cmux.ts" ~/.pi/agent/extensions/cmux.ts
@@ -136,6 +137,7 @@ export default function cmuxExtension(pi: ExtensionAPI) {
 	}
 
 	const password = resolveSocketPassword();
+	const surfaceId = env.CMUX_SURFACE_ID!;
 	const tabOpt = ` --tab=${workspaceId}`;
 
 	// -- Title spinner state ---------------------------------------------
@@ -201,6 +203,21 @@ export default function cmuxExtension(pi: ExtensionAPI) {
 		}
 	}
 
+	// -- Notifications ---------------------------------------------------
+
+	/** Send a completion notification (sidebar text + macOS system alert). */
+	function sendNotification(body: string): void {
+		const title = "Pi";
+		const subtitle = "Completed";
+		const sanitized = sanitizeForNotification(body);
+		// Format: notify_target <workspaceId> <surfaceId> <Title>|<Subtitle>|<Body>
+		sendV1(
+			socketPath!,
+			`notify_target ${workspaceId} ${surfaceId} ${title}|${subtitle}|${sanitized}`,
+			password,
+		);
+	}
+
 	// -- Agent PID (for stale-session detection + port scanning) ---------
 
 	function registerPid(): void {
@@ -222,17 +239,68 @@ export default function cmuxExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_execution_start", async () => {
-		// Keep spinning — already started by agent_start.
-		// (No need to change label since it's in the title, not a status row.)
 		await startSpinner();
 	});
 
-	pi.on("agent_end", async () => {
+	pi.on("agent_end", async (event) => {
 		stopSpinner();
+
+		// Extract last assistant message and send notification
+		const lastMessage = extractLastAssistantMessage(event);
+		if (lastMessage) {
+			sendNotification(lastMessage);
+		}
 	});
 
 	pi.on("session_shutdown", async () => {
 		stopSpinner();
 		clearPid();
 	});
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** Sanitize text for the notify_target pipe-delimited protocol. */
+function sanitizeForNotification(text: string): string {
+	return text
+		.replace(/[\r\n]+/g, " ")
+		.replace(/\|/g, "-")
+		.trim()
+		.slice(0, 200);
+}
+
+/** Extract the last assistant message text from the agent_end event. */
+function extractLastAssistantMessage(event: any): string | null {
+	// Pi's agent_end event may include messages array
+	const messages = event?.messages;
+	if (Array.isArray(messages) && messages.length > 0) {
+		// Walk backwards to find the last assistant message
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const msg = messages[i];
+			if (msg?.role === "assistant" && typeof msg?.content === "string" && msg.content.trim()) {
+				return msg.content.trim();
+			}
+			// Handle content as array of parts
+			if (msg?.role === "assistant" && Array.isArray(msg?.content)) {
+				const textParts = msg.content
+					.filter((p: any) => p?.type === "text" && p?.text)
+					.map((p: any) => p.text);
+				if (textParts.length > 0) {
+					return textParts.join(" ").trim();
+				}
+			}
+		}
+	}
+
+	// Fallback: try event.response or event.lastMessage
+	if (typeof event?.response === "string" && event.response.trim()) {
+		return event.response.trim();
+	}
+	if (typeof event?.lastMessage === "string" && event.lastMessage.trim()) {
+		return event.lastMessage.trim();
+	}
+
+	return null;
 }
