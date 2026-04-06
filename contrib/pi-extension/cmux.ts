@@ -238,7 +238,7 @@ export default function cmuxExtension(pi: ExtensionAPI) {
 		await startSpinner();
 	});
 
-	pi.on("tool_execution_start", async () => {
+	pi.on("tool_call", async () => {
 		await startSpinner();
 	});
 
